@@ -249,6 +249,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
       skipPermissions: this.config.skipPermissions !== false,
       includeSessionId: false,
       model: this.modelId,
+      effort: this.config.effort,
     })
 
     log.info("doGenerate starting", {
@@ -591,6 +592,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
       sessionKey: sk,
       skipPermissions,
       model: this.modelId,
+      effort: this.config.effort,
     })
 
     const stream = new ReadableStream<LanguageModelV3StreamPart>({

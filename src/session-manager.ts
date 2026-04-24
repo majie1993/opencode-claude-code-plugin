@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { createInterface } from "node:readline"
 import { EventEmitter } from "node:events"
+import type { ClaudeCodeEffort } from "./types.js"
 import { log } from "./logger.js"
 
 export interface ActiveProcess {
@@ -107,8 +108,9 @@ export function buildCliArgs(opts: {
   skipPermissions: boolean
   includeSessionId?: boolean
   model?: string
+  effort?: ClaudeCodeEffort
 }): string[] {
-  const { sessionKey, skipPermissions, includeSessionId = true, model } = opts
+  const { sessionKey, skipPermissions, includeSessionId = true, model, effort } = opts
   const args = [
     "--output-format",
     "stream-json",
@@ -119,6 +121,10 @@ export function buildCliArgs(opts: {
 
   if (model) {
     args.push("--model", model)
+  }
+
+  if (effort) {
+    args.push("--effort", effort)
   }
 
   if (includeSessionId) {

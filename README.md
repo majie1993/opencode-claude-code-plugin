@@ -52,7 +52,8 @@ Add this to your project's `opencode.json`:
         }
       },
       "options": {
-        "cliPath": "claude"
+        "cliPath": "claude",
+        "effort": "high"
       }
     }
   }
@@ -62,6 +63,8 @@ Add this to your project's `opencode.json`:
 Replace `"opencode-claude-code-plugin"` with a `file://` path if you're using a local build.
 
 The model IDs (`haiku`, `sonnet`, `opus`) are passed directly to `claude --model`, which accepts these aliases natively.
+
+The `effort` option controls Claude Code's `--effort` level. Supported values are `auto`, `low`, `medium`, `high`, `xhigh`, and `max`. The default is `auto`, which omits `--effort` and lets Claude Code use its own default behavior.
 
 ## How it works
 
