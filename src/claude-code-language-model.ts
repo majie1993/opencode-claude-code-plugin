@@ -1,10 +1,9 @@
 import type {
-  LanguageModelV2,
-  LanguageModelV2CallWarning,
-  LanguageModelV2Content,
-  LanguageModelV2FinishReason,
-  LanguageModelV2StreamPart,
-  LanguageModelV2Usage,
+  LanguageModelV3,
+  LanguageModelV3Content,
+  LanguageModelV3FinishReason,
+  LanguageModelV3StreamPart,
+  LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import { generateId } from "@ai-sdk/provider-utils"
 import type { ClaudeCodeConfig, ClaudeStreamMessage } from "./types.js"
@@ -22,8 +21,61 @@ import {
 } from "./session-manager.js"
 import { log } from "./logger.js"
 
-export class ClaudeCodeLanguageModel implements LanguageModelV2 {
-  readonly specificationVersion = "v2"
+type Prompt = Parameters<LanguageModelV3["doGenerate"]>[0]["prompt"]
+
+function usageFromClaudeUsage(
+  usage?: ClaudeStreamMessage["usage"],
+): LanguageModelV3Usage {
+  const noCache = usage?.input_tokens
+  const cacheRead = usage?.cache_read_input_tokens
+  const cacheWrite = usage?.cache_creation_input_tokens
+  const inputTotal = [noCache, cacheRead, cacheWrite].some(
+    (value) => value !== undefined,
+  )
+    ? (noCache ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
+    : undefined
+  const outputTotal = usage?.output_tokens
+
+  return {
+    inputTokens: {
+      total: inputTotal,
+      noCache,
+      cacheRead,
+      cacheWrite,
+    },
+    outputTokens: {
+      total: outputTotal,
+      text: outputTotal,
+      reasoning: undefined,
+    },
+    raw: usage as any,
+  }
+}
+
+function emptyUsage(): LanguageModelV3Usage {
+  return {
+    inputTokens: {
+      total: 0,
+      noCache: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    },
+    outputTokens: {
+      total: 0,
+      text: 0,
+      reasoning: 0,
+    },
+  }
+}
+
+function finishReason(
+  unified: LanguageModelV3FinishReason["unified"],
+): LanguageModelV3FinishReason {
+  return { unified, raw: unified }
+}
+
+export class ClaudeCodeLanguageModel implements LanguageModelV3 {
+  readonly specificationVersion = "v3"
   readonly modelId: string
   private readonly config: ClaudeCodeConfig
 
@@ -42,9 +94,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
     return Array.isArray(options?.tools) ? "tools" : "no-tools"
   }
 
-  private latestUserText(
-    prompt: Parameters<LanguageModelV2["doGenerate"]>[0]["prompt"],
-  ): string {
+  private latestUserText(prompt: Prompt): string {
     for (let i = prompt.length - 1; i >= 0; i--) {
       const msg = prompt[i]
       if (msg.role !== "user") continue
@@ -66,9 +116,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
     return ""
   }
 
-  private synthesizeTitle(
-    prompt: Parameters<LanguageModelV2["doGenerate"]>[0]["prompt"],
-  ): string {
+  private synthesizeTitle(prompt: Prompt): string {
     const source = this.latestUserText(prompt)
       .replace(/\s+/g, " ")
       .replace(/[^\p{L}\p{N}\s-]/gu, " ")
@@ -131,9 +179,9 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
   }
 
   async doGenerate(
-    options: Parameters<LanguageModelV2["doGenerate"]>[0],
-  ): Promise<Awaited<ReturnType<LanguageModelV2["doGenerate"]>>> {
-    const warnings: LanguageModelV2CallWarning[] = []
+    options: Parameters<LanguageModelV3["doGenerate"]>[0],
+  ): Promise<Awaited<ReturnType<LanguageModelV3["doGenerate"]>>> {
+    const warnings: any[] = []
     const cwd = this.config.cwd ?? process.cwd()
     const scope = this.requestScope(options as any)
     const sk = sessionKey(cwd, `${this.modelId}::${scope}`)
@@ -142,12 +190,8 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
       const text = this.synthesizeTitle(options.prompt)
       return {
         content: [{ type: "text", text }] as any,
-        finishReason: "stop",
-        usage: {
-          inputTokens: 0,
-          outputTokens: 0,
-          totalTokens: 0,
-        },
+        finishReason: finishReason("stop"),
+        usage: emptyUsage(),
         request: { body: { text: "" } },
         response: {
           id: generateId(),
@@ -178,6 +222,26 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
     const includeHistoryContext = !hasExistingSession && hasPriorConversation
 
     const userMsg = getClaudeUserMessage(options.prompt, includeHistoryContext)
+    if (!userMsg) {
+      return {
+        content: [{ type: "text", text: " " }] as any,
+        finishReason: finishReason("stop"),
+        usage: emptyUsage(),
+        request: { body: { text: "" } },
+        response: {
+          id: generateId(),
+          timestamp: new Date(),
+          modelId: this.modelId,
+        },
+        providerMetadata: {
+          "claude-code": {
+            synthetic: true,
+            path: "empty-input",
+          },
+        },
+        warnings,
+      }
+    }
 
     // doGenerate always spawns a fresh process, never reuse session ID
     const cliArgs = buildCliArgs({
@@ -356,7 +420,8 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
       proc.stdin?.write(userMsg + "\n")
     })
 
-    const content: LanguageModelV2Content[] = []
+    const content: LanguageModelV3Content[] = []
+    let hasUnexecutedToolCall = false
 
     if (result.thinking) {
       content.push({
@@ -387,6 +452,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
         skip,
       } = mapTool(tc.name, tc.args)
       if (skip) continue
+      if (!executed) hasUnexecutedToolCall = true
       content.push({
         type: "tool-call",
         toolCallId: tc.id,
@@ -396,20 +462,11 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
       } as any)
     }
 
-    const usage: LanguageModelV2Usage = {
-      inputTokens: result.usage?.input_tokens,
-      outputTokens: result.usage?.output_tokens,
-      totalTokens:
-        result.usage?.input_tokens && result.usage?.output_tokens
-          ? result.usage.input_tokens + result.usage.output_tokens
-          : undefined,
-    }
+    const usage = usageFromClaudeUsage(result.usage)
 
     return {
       content,
-      finishReason: (result.toolCalls.length > 0
-        ? "tool-calls"
-        : "stop") as LanguageModelV2FinishReason,
+      finishReason: finishReason(hasUnexecutedToolCall ? "tool-calls" : "stop"),
       usage,
       request: { body: { text: userMsg } },
       response: {
@@ -429,9 +486,9 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
   }
 
   async doStream(
-    options: Parameters<LanguageModelV2["doStream"]>[0],
-  ): Promise<Awaited<ReturnType<LanguageModelV2["doStream"]>>> {
-    const warnings: LanguageModelV2CallWarning[] = []
+    options: Parameters<LanguageModelV3["doStream"]>[0],
+  ): Promise<Awaited<ReturnType<LanguageModelV3["doStream"]>>> {
+    const warnings: any[] = []
     const cwd = this.config.cwd ?? process.cwd()
     const cliPath = this.config.cliPath
     const skipPermissions = this.config.skipPermissions !== false
@@ -441,7 +498,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
     if (scope === "no-tools") {
       const text = this.synthesizeTitle(options.prompt)
       const textId = generateId()
-      const stream = new ReadableStream<LanguageModelV2StreamPart>({
+      const stream = new ReadableStream<LanguageModelV3StreamPart>({
         start(controller) {
           controller.enqueue({ type: "stream-start", warnings })
           controller.enqueue({ type: "text-start", id: textId } as any)
@@ -453,12 +510,8 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
           controller.enqueue({ type: "text-end", id: textId })
           controller.enqueue({
             type: "finish",
-            finishReason: "stop",
-            usage: {
-              inputTokens: 0,
-              outputTokens: 0,
-              totalTokens: 0,
-            },
+            finishReason: finishReason("stop"),
+            usage: emptyUsage(),
             providerMetadata: {
               "claude-code": {
                 synthetic: true,
@@ -492,6 +545,39 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
       !hasExistingSession && !hasActiveProcess && hasPriorConversation
 
     const userMsg = getClaudeUserMessage(options.prompt, includeHistoryContext)
+    if (!userMsg) {
+      const textId = generateId()
+      const stream = new ReadableStream<LanguageModelV3StreamPart>({
+        start(controller) {
+          controller.enqueue({ type: "stream-start", warnings })
+          controller.enqueue({ type: "text-start", id: textId } as any)
+          controller.enqueue({
+            type: "text-delta",
+            id: textId,
+            delta: " ",
+          })
+          controller.enqueue({ type: "text-end", id: textId })
+          controller.enqueue({
+            type: "finish",
+            finishReason: finishReason("stop"),
+            usage: emptyUsage(),
+            providerMetadata: {
+              "claude-code": {
+                synthetic: true,
+                path: "empty-input",
+              },
+            },
+          })
+          controller.close()
+        },
+      })
+
+      return {
+        stream,
+        request: { body: { text: "" } },
+        response: { headers: {} },
+      }
+    }
 
     log.info("doStream starting", {
       cwd,
@@ -507,7 +593,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
       model: this.modelId,
     })
 
-    const stream = new ReadableStream<LanguageModelV2StreamPart>({
+    const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start(controller) {
         let activeProcess = getActiveProcess(sk)
         let proc: import("child_process").ChildProcess
@@ -533,6 +619,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
 
         let turnCompleted = false
         let controllerClosed = false
+        let hasUnexecutedToolCall = false
 
         const toolCallMap = new Map<
           number,
@@ -591,16 +678,6 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
                 reasoningStarted.set(idx, true)
               }
 
-              if (block.type === "text") {
-                if (!textStarted) {
-                  controller.enqueue({
-                    type: "text-start",
-                    id: textId,
-                  } as any)
-                  textStarted = true
-                }
-              }
-
               if (block.type === "tool_use" && block.id && block.name) {
                 toolCallMap.set(idx, {
                   id: block.id,
@@ -613,12 +690,13 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
                   block.name !== "ask_user_question" &&
                   block.name !== "ExitPlanMode"
                 ) {
-                  const { name: mappedName, skip } = mapTool(block.name)
+                  const { name: mappedName, executed, skip } = mapTool(block.name)
                   if (!skip) {
                     controller.enqueue({
                       type: "tool-input-start",
                       id: block.id,
                       toolName: mappedName,
+                      providerExecuted: executed,
                     } as any)
                     log.info("tool started", {
                       name: block.name,
@@ -760,12 +838,17 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
                   } = mapTool(tc.name, parsedInput)
 
                   if (!skip) {
+                    if (!executed) hasUnexecutedToolCall = true
                     toolCallsById.set(tc.id, {
                       id: tc.id,
                       name: tc.name,
                       input: parsedInput,
                     })
 
+                    controller.enqueue({
+                      type: "tool-input-end",
+                      id: tc.id,
+                    } as any)
                     controller.enqueue({
                       type: "tool-call",
                       toolCallId: tc.id,
@@ -890,6 +973,12 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
                         type: "tool-input-start",
                         id: block.id,
                         toolName: mappedName,
+                        providerExecuted: executed,
+                      } as any)
+                      if (!executed) hasUnexecutedToolCall = true
+                      controller.enqueue({
+                        type: "tool-input-end",
+                        id: block.id,
                       } as any)
                       controller.enqueue({
                         type: "tool-call",
@@ -995,18 +1084,10 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
 
               controller.enqueue({
                 type: "finish",
-                finishReason:
-                  toolCallMap.size > 0 ? "tool-calls" : "stop",
-                usage: {
-                  inputTokens: msg.usage?.input_tokens,
-                  outputTokens: msg.usage?.output_tokens,
-                  totalTokens:
-                    msg.usage?.input_tokens &&
-                    msg.usage?.output_tokens
-                      ? msg.usage.input_tokens +
-                        msg.usage.output_tokens
-                      : undefined,
-                },
+                finishReason: finishReason(
+                  hasUnexecutedToolCall ? "tool-calls" : "stop",
+                ),
+                usage: usageFromClaudeUsage(msg.usage),
                 providerMetadata: {
                   "claude-code": resultMeta,
                 },
@@ -1039,12 +1120,8 @@ export class ClaudeCodeLanguageModel implements LanguageModelV2 {
           }
           controller.enqueue({
             type: "finish",
-            finishReason: "stop",
-            usage: {
-              inputTokens: undefined,
-              outputTokens: undefined,
-              totalTokens: undefined,
-            },
+            finishReason: finishReason("stop"),
+            usage: usageFromClaudeUsage(resultMeta.usage),
             providerMetadata: {
               "claude-code": resultMeta,
             },
