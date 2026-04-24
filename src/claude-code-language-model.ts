@@ -74,6 +74,32 @@ function finishReason(
   return { unified, raw: unified }
 }
 
+function isAskUserQuestionTool(name: string): boolean {
+  return name === "AskUserQuestion" || name === "ask_user_question"
+}
+
+function extractUserQuestion(input: unknown): string {
+  const parsedInput = (input ?? {}) as Record<string, any>
+
+  if (
+    Array.isArray(parsedInput.questions) &&
+    parsedInput.questions.length > 0
+  ) {
+    const first = parsedInput.questions[0]
+    return first?.question || first?.text || "Question?"
+  }
+
+  return parsedInput.question || parsedInput.text || "Question?"
+}
+
+function formatUserQuestion(question: string): string {
+  return `\n\n**Claude needs your input:** ${question}\n\nReply with your answer to continue.\n\n`
+}
+
+function formatPlanDecision(plan: string): string {
+  return `\n\n${plan}\n\n---\n**Claude finished planning and was stopped before implementation.**\n\nReview the plan and decide the next step in opencode.\n`
+}
+
 export class ClaudeCodeLanguageModel implements LanguageModelV3 {
   readonly specificationVersion = "v3"
   readonly modelId: string
@@ -307,18 +333,12 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                 thinkingText += block.thinking
               }
               if (block.type === "tool_use" && block.id && block.name) {
-                if (
-                  block.name === "AskUserQuestion" ||
-                  block.name === "ask_user_question"
-                ) {
-                  // Emit question as text
-                  const parsedInput = (block.input ?? {}) as Record<
-                    string,
-                    unknown
-                  >
-                  const question =
-                    (parsedInput?.question as string) || "Question?"
-                  responseText += `\n\n_Asking: ${question}_\n\n`
+                if (isAskUserQuestionTool(block.name)) {
+                  responseText += formatUserQuestion(
+                    extractUserQuestion(block.input),
+                  )
+                  rl.close()
+                  proc.kill()
                   continue
                 }
 
@@ -328,7 +348,9 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                     unknown
                   >
                   const plan = (parsedInput?.plan as string) || ""
-                  responseText += `\n\n${plan}\n\n---\n**Do you want to proceed with this plan?** (yes/no)\n`
+                  responseText += formatPlanDecision(plan)
+                  rl.close()
+                  proc.kill()
                   continue
                 }
 
@@ -639,6 +661,45 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
           usage?: ClaudeStreamMessage["usage"]
         } = {}
 
+        const finishForDecision = (metadata: Record<string, unknown>) => {
+          if (controllerClosed) return
+          turnCompleted = true
+
+          if (textStarted) {
+            controller.enqueue({ type: "text-end", id: textId })
+          }
+
+          for (const [idx, reasoningId] of reasoningIds) {
+            if (reasoningStarted.get(idx)) {
+              controller.enqueue({
+                type: "reasoning-end",
+                id: reasoningId,
+              } as any)
+            }
+          }
+
+          controller.enqueue({
+            type: "finish",
+            finishReason: finishReason("stop"),
+            usage: usageFromClaudeUsage(resultMeta.usage),
+            providerMetadata: {
+              "claude-code": {
+                ...resultMeta,
+                ...metadata,
+              },
+            },
+          })
+
+          controllerClosed = true
+          lineEmitter.off("line", lineHandler)
+          lineEmitter.off("close", closeHandler)
+          deleteActiveProcess(sk)
+
+          try {
+            controller.close()
+          } catch {}
+        }
+
         const lineHandler = (line: string) => {
           if (!line.trim()) return
           if (controllerClosed) return
@@ -688,8 +749,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                 })
 
                 if (
-                  block.name !== "AskUserQuestion" &&
-                  block.name !== "ask_user_question" &&
+                  !isAskUserQuestionTool(block.name) &&
                   block.name !== "ExitPlanMode"
                 ) {
                   const { name: mappedName, executed, skip } = mapTool(block.name)
@@ -749,11 +809,16 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                 const tc = toolCallMap.get(idx)
                 if (tc) {
                   tc.inputJson += delta.partial_json
-                  controller.enqueue({
-                    type: "tool-input-delta",
-                    id: tc.id,
-                    delta: delta.partial_json,
-                  } as any)
+                  if (
+                    !isAskUserQuestionTool(tc.name) &&
+                    tc.name !== "ExitPlanMode"
+                  ) {
+                    controller.enqueue({
+                      type: "tool-input-delta",
+                      id: tc.id,
+                      delta: delta.partial_json,
+                    } as any)
+                  }
                 }
               }
             }
@@ -781,28 +846,8 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                   parsedInput = JSON.parse(tc.inputJson || "{}")
                 } catch {}
 
-                if (
-                  tc.name === "AskUserQuestion" ||
-                  tc.name === "ask_user_question"
-                ) {
-                  // Emit question as text
-                  let question = "Question?"
-                  if (
-                    parsedInput?.questions &&
-                    Array.isArray(parsedInput.questions) &&
-                    parsedInput.questions.length > 0
-                  ) {
-                    question =
-                      parsedInput.questions[0].question ||
-                      parsedInput.questions[0].text ||
-                      "Question?"
-                  } else {
-                    question =
-                      parsedInput?.question ||
-                      parsedInput?.text ||
-                      "Question?"
-                  }
-
+                if (isAskUserQuestionTool(tc.name)) {
+                  const question = extractUserQuestion(parsedInput)
                   if (!textStarted) {
                     controller.enqueue({
                       type: "text-start",
@@ -813,10 +858,11 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                   controller.enqueue({
                     type: "text-delta",
                     id: textId,
-                    delta: `\n\n_Asking: ${question}_\n\n`,
+                    delta: formatUserQuestion(question),
                   })
+                  finishForDecision({ awaitingUserInput: true })
+                  return
                 } else if (tc.name === "ExitPlanMode") {
-                  // Emit plan as text and ask user to accept/refuse
                   const plan = (parsedInput?.plan as string) || ""
 
                   if (!textStarted) {
@@ -829,8 +875,10 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                   controller.enqueue({
                     type: "text-delta",
                     id: textId,
-                    delta: `\n\n${plan}\n\n---\n**Do you want to proceed with this plan?** (yes/no)\n`,
+                    delta: formatPlanDecision(plan),
                   })
+                  finishForDecision({ awaitingPlanDecision: true })
+                  return
                 } else {
                   const {
                     name: mappedName,
@@ -915,25 +963,8 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                     input: parsedInput,
                   })
 
-                  if (
-                    block.name === "AskUserQuestion" ||
-                    block.name === "ask_user_question"
-                  ) {
-                    let question = "Question?"
-                    if (
-                      parsedInput?.questions &&
-                      Array.isArray(parsedInput.questions) &&
-                      parsedInput.questions.length > 0
-                    ) {
-                      const q = parsedInput.questions[0] as any
-                      question = q.question || q.text || "Question?"
-                    } else {
-                      question =
-                        (parsedInput?.question as string) ||
-                        (parsedInput?.text as string) ||
-                        "Question?"
-                    }
-
+                  if (isAskUserQuestionTool(block.name)) {
+                    const question = extractUserQuestion(parsedInput)
                     if (!textStarted) {
                       controller.enqueue({
                         type: "text-start",
@@ -944,10 +975,11 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                     controller.enqueue({
                       type: "text-delta",
                       id: textId,
-                      delta: `\n\n_Asking: ${question}_\n\n`,
+                      delta: formatUserQuestion(question),
                     })
+                    finishForDecision({ awaitingUserInput: true })
+                    return
                   } else if (block.name === "ExitPlanMode") {
-                    // Emit plan as text and ask user to accept/refuse
                     const plan = (parsedInput?.plan as string) || ""
 
                     if (!textStarted) {
@@ -960,8 +992,10 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                     controller.enqueue({
                       type: "text-delta",
                       id: textId,
-                      delta: `\n\n${plan}\n\n---\n**Do you want to proceed with this plan?** (yes/no)\n`,
+                      delta: formatPlanDecision(plan),
                     })
+                    finishForDecision({ awaitingPlanDecision: true })
+                    return
                   } else {
                     const {
                       name: mappedName,

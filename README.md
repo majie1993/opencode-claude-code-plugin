@@ -154,11 +154,13 @@ Requires the `claude` CLI to be installed and authenticated.
 
 ## Plan mode
 
-When Claude finishes planning, the plugin does **not** automatically exit plan mode (since a plugin cannot switch opencode's mode). Instead, the plan is displayed as text with a confirmation prompt.
+When Claude finishes planning, the plugin displays the plan and stops the current Claude CLI process before implementation starts. Review the plan and decide the next step in opencode; you can switch model or continue manually.
 
-To proceed after reviewing the plan:
-1. Switch to **build mode** using `Tab`
-2. Enter `yes` (or `no` to reject) into the prompt
+To proceed after reviewing the plan, switch to **build mode** using `Tab` and continue with the model you want to use.
+
+## Claude questions
+
+When Claude asks a follow-up question, the plugin displays the question and stops the current Claude CLI process. Reply in opencode with your answer to continue; this prevents Claude from skipping the unanswered question and continuing with implementation work.
 
 ## Known limitations
 
