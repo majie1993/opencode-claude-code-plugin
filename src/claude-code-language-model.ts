@@ -17,6 +17,7 @@ import {
   getClaudeSessionId,
   deleteClaudeSessionId,
   deleteActiveProcess,
+  stopClaudeProcess,
   sessionKey,
 } from "./session-manager.js"
 import { log } from "./logger.js"
@@ -290,6 +291,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
 
     const proc = spawn(this.config.cliPath, cliArgs, {
       cwd,
+      detached: true,
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, TERM: "xterm-256color" },
     })
@@ -338,7 +340,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                     extractUserQuestion(block.input),
                   )
                   rl.close()
-                  proc.kill()
+                  stopClaudeProcess(proc)
                   continue
                 }
 
@@ -350,7 +352,7 @@ export class ClaudeCodeLanguageModel implements LanguageModelV3 {
                   const plan = (parsedInput?.plan as string) || ""
                   responseText += formatPlanDecision(plan)
                   rl.close()
-                  proc.kill()
+                  stopClaudeProcess(proc)
                   continue
                 }
 

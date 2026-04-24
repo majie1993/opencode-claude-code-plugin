@@ -23,10 +23,27 @@ export function setActiveProcess(key: string, ap: ActiveProcess): void {
   activeProcesses.set(key, ap)
 }
 
+export function stopClaudeProcess(proc: ChildProcess): void {
+  if (!proc.pid) {
+    proc.kill()
+    return
+  }
+
+  try {
+    process.kill(-proc.pid, "SIGTERM")
+  } catch (error) {
+    log.debug("failed to kill claude process group, killing process", {
+      pid: proc.pid,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    proc.kill()
+  }
+}
+
 export function deleteActiveProcess(key: string): void {
   const ap = activeProcesses.get(key)
   if (ap) {
-    ap.proc.kill()
+    stopClaudeProcess(ap.proc)
     activeProcesses.delete(key)
   }
 }
@@ -53,6 +70,7 @@ export function spawnClaudeProcess(
 
   const proc = spawn(cliPath, cliArgs, {
     cwd,
+    detached: true,
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, TERM: "xterm-256color" },
   })
